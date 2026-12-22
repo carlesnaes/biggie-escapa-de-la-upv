@@ -17,6 +17,15 @@ var ALERT_EMPTY_TIME = 3.0;
 var ENEMY_SPEED_FACTOR = 1.15;
 var VISION_RANGE_FACTOR = 1.1;
 var ALERT_COLOR = new THREE.Color(0xff2738);
+// Aviso encima del enemigo: "?" amarilla si estas cerca, "!" roja si te ve
+var MARKER_COLOR = new THREE.Color(0xffd23f);
+var EXCLAMATION_COLOR = new THREE.Color(0xff8a2a);
+var LIGHT_COLOR = new THREE.Color(0xfff3dc);
+var markerQuaternion = new THREE.Quaternion();
+var markerPosition = new THREE.Vector3();
+var cameraDirection = new THREE.Vector3();
+var WARNING_RANGE_FACTOR = 1.35;
+var WARNING_ANGLE_FACTOR = 1.3;
 var currentLevel = 0;
 var levelToken = 0;
 var firstPerson = false;
@@ -994,7 +1003,7 @@ function createPoliceCar(x, z, angle, routeCoordinates)
     });
 
     var headlight = new THREE.SpotLight(
-      0xfff0c8, 1.3, 16, THREE.MathUtils.degToRad(24), 0.45, 1.2
+      LIGHT_COLOR, 1.3, 16, THREE.MathUtils.degToRad(24), 0.45, 1.2
     );
     headlight.name = 'faros';
     headlight.position.set(0, 0.95, 2.1);
@@ -1007,6 +1016,10 @@ function createPoliceCar(x, z, angle, routeCoordinates)
     car.field = createVisionField(car.range, car.halfAngle, 0xff8738, 0.2);
     car.field.position.set(0, 0.03, CAR_LENGTH / 2);
     group.add(car.field);
+
+    car.marker = createAlertMarker(2.6);
+    group.add(car.marker);
+    car.light = headlight;
   } else {
     var alongX = Math.abs(Math.sin(angle)) > 0.5;
     colliders.push({
@@ -1542,7 +1555,7 @@ function createSecurityCamera(
   field.position.y = -CAMERA_HEIGHT + 0.04;
   pivot.add(field);
 
-  var spot = new THREE.SpotLight(0xffd86a, 1.25, range, halfAngle, 0.35, 1.6);
+  var spot = new THREE.SpotLight(LIGHT_COLOR, 1.25, range, halfAngle, 0.35, 1.6);
   spot.position.set(0, 0.2, 0.6);
   // Sin sombras: cada foco con sombra es otra pasada de toda la escena
   spot.castShadow = false;
@@ -1553,11 +1566,16 @@ function createSecurityCamera(
   pivot.add(target);
   spot.target = target;
 
+  var marker = createAlertMarker(0.55);
+  pivot.add(marker);
+
   scene.add(group);
   securityCameras.push({
     group: group,
     pivot: pivot,
     field: field,
+    marker: marker,
+    light: spot,
     sweep: sweep,
     phase: phase,
     speed: 0.72 * ENEMY_SPEED_FACTOR,
@@ -1650,6 +1668,19 @@ function createGuard(routeCoordinates, phase, options)
   field.position.y = 0.025;
   group.add(field);
 
+  var marker = createAlertMarker(2.2);
+  group.add(marker);
+
+  // Linterna: foco sin sombras que apunta hacia donde mira
+  var flashlight = new THREE.SpotLight(LIGHT_COLOR, 0.9, range, halfAngle, 0.4, 1.6);
+  flashlight.name = 'linterna';
+  flashlight.position.set(0.25, 1.35, 0.3);
+  var target = new THREE.Object3D();
+  target.position.set(0, 0, range);
+  group.add(target);
+  flashlight.target = target;
+  group.add(flashlight);
+
   scene.add(group);
 
   var guard = {
@@ -1660,6 +1691,8 @@ function createGuard(routeCoordinates, phase, options)
     range: range,
     halfAngle: halfAngle,
     field: field,
+    marker: marker,
+    light: flashlight,
     phase: phase,
     mixer: null,
     action: null,
@@ -2033,6 +2066,7 @@ function update(delta, time)
   updateBeacons();
   updateExitAnimation();
   updateCamera();
+  updateEdgeArrows(gameState === 'playing' && mouseCaptured);
   updateTimerHud();
   stats.update();
 }
@@ -2207,6 +2241,9 @@ function checkEnemyVision(delta)
     forward.set(0, 0, 1).applyQuaternion(worldQuaternion).normalize();
     if (canSeePlayer(origin, forward, securityCamera.range, securityCamera.halfAngle)) {
       watchers.push(securityCamera.field);
+      securityCamera.marker.userData.state = 'seen';
+    } else {
+      setNearState(securityCamera, origin, forward);
     }
   });
 
@@ -2217,6 +2254,9 @@ function checkEnemyVision(delta)
     forward.set(0, 0, 1).applyQuaternion(worldQuaternion).normalize();
     if (canSeePlayer(origin, forward, guard.range, guard.halfAngle)) {
       watchers.push(guard.field);
+      guard.marker.userData.state = 'seen';
+    } else {
+      setNearState(guard, origin, forward);
     }
   });
 
@@ -2229,7 +2269,10 @@ function checkEnemyVision(delta)
     origin.y += 0.9;
     if (canSeePlayer(origin, forward, car.range, car.halfAngle)) {
       watchers.push(car.field);
+      car.marker.userData.state = 'seen';
       message = 'Los faros del coche patrulla te han iluminado.';
+    } else {
+      setNearState(car, origin, forward);
     }
   });
 
@@ -2253,10 +2296,214 @@ function updateAlert(delta, watchers, message)
   });
 
   updateAlertHud();
+  updateAlertMarkers();
 
   if (alertLevel >= 1) {
     finishGame(false, watchers[0], message);
   }
+}
+
+// Aviso con material basico (se ve aunque este oscuro): "?" y "!"
+function createAlertMarker(height)
+{
+  var marker = new THREE.Group();
+  marker.name = 'aviso';
+
+  // "?": arco de toro, palito y punto
+  var questionMaterial = new THREE.MeshBasicMaterial({ color: MARKER_COLOR });
+  var question = new THREE.Group();
+  var hook = new THREE.Mesh(
+    new THREE.TorusGeometry(0.15, 0.055, 8, 24, Math.PI * 1.45),
+    questionMaterial
+  );
+  hook.position.y = 0.52;
+  hook.rotation.z = -Math.PI / 2;
+  question.add(hook);
+  var stem = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 0.17, 10), questionMaterial);
+  stem.position.y = 0.285;
+  question.add(stem);
+  var questionDot = new THREE.Mesh(new THREE.SphereGeometry(0.08, 12, 8), questionMaterial);
+  question.add(questionDot);
+  marker.add(question);
+
+  // "!": barra y punto
+  var exclamationMaterial = new THREE.MeshBasicMaterial({ color: EXCLAMATION_COLOR });
+  var exclamation = new THREE.Group();
+  var bar = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.06, 0.5, 12), exclamationMaterial);
+  bar.position.y = 0.42;
+  exclamation.add(bar);
+  var dot = new THREE.Mesh(new THREE.SphereGeometry(0.09, 12, 8), exclamationMaterial);
+  exclamation.add(dot);
+  marker.add(exclamation);
+
+  marker.position.y = height;
+  marker.visible = false;
+  marker.userData.question = question;
+  marker.userData.exclamation = exclamation;
+  marker.userData.material = exclamationMaterial;
+  marker.userData.state = 'none';
+  marker.userData.mapDot = createMapDot();
+  return marker;
+}
+
+// Circulo que solo se ve en el minimapa, igual que la flecha del jugador
+function createMapDot()
+{
+  var mapDot = new THREE.Mesh(
+    new THREE.CircleGeometry(1.1, 20),
+    new THREE.MeshBasicMaterial({ color: MARKER_COLOR })
+  );
+  mapDot.name = 'aviso minimapa';
+  mapDot.rotation.x = -Math.PI / 2;
+  mapDot.visible = false;
+  scene.add(mapDot);
+  return mapDot;
+}
+
+// Cerca: dentro de un cono algo mas grande que el de vision, pero aun no te ve
+function setNearState(enemy, origin, forward)
+{
+  var near = canSeePlayer(
+    origin,
+    forward,
+    enemy.range * WARNING_RANGE_FACTOR,
+    Math.min(enemy.halfAngle * WARNING_ANGLE_FACTOR, Math.PI / 2)
+  );
+  enemy.marker.userData.state = near ? 'near' : 'none';
+}
+
+// "?" amarilla si estas cerca, "!" de naranja a rojo y latiendo si te ve
+function updateAlertMarkers()
+{
+  var pulse = 1 + Math.sin(clock.elapsedTime * 10) * 0.12;
+  getAlertEnemies().forEach(function(enemy) {
+    var marker = enemy.marker;
+    var state = marker.userData.state;
+    marker.visible = state === 'seen' || state === 'near';
+    marker.userData.question.visible = state === 'near';
+    marker.userData.exclamation.visible = state === 'seen';
+
+    if (state === 'seen') {
+      marker.userData.material.color.copy(EXCLAMATION_COLOR).lerp(ALERT_COLOR, alertLevel);
+      marker.scale.setScalar(pulse * (1 + alertLevel * 0.3));
+    } else {
+      marker.scale.setScalar(1);
+    }
+    if (marker.visible) {
+      faceCamera(marker);
+      updateMapDot(marker, pulse);
+    }
+    if (enemy.light) updateEnemyLight(enemy.light, state);
+  });
+}
+
+// Mismo color que el simbolo, encima del enemigo en el minimapa
+function updateMapDot(marker, pulse)
+{
+  var mapDot = marker.userData.mapDot;
+  marker.getWorldPosition(markerPosition);
+  mapDot.position.set(markerPosition.x, 3.0, markerPosition.z);
+  if (marker.userData.state === 'seen') {
+    mapDot.material.color.copy(marker.userData.material.color);
+    mapDot.scale.setScalar(pulse * 1.2);
+  } else {
+    mapDot.material.color.copy(MARKER_COLOR);
+    mapDot.scale.setScalar(1);
+  }
+}
+
+function showMapDots(show)
+{
+  getAllMarkers().forEach(function(marker) {
+    marker.userData.mapDot.visible = show && marker.visible;
+  });
+}
+
+// Flecha en el borde si el enemigo que te avisa esta fuera de pantalla
+function updateEdgeArrows(active)
+{
+  var container = document.getElementById('edge-arrows');
+  var used = 0;
+
+  if (active) {
+    var halfWidth = window.innerWidth / 2;
+    var halfHeight = window.innerHeight / 2;
+    camera.getWorldDirection(cameraDirection);
+
+    getAllMarkers().forEach(function(marker) {
+      if (!marker.visible) return;
+      marker.getWorldPosition(markerPosition);
+      var behind = markerPosition.clone().sub(camera.position).dot(cameraDirection) < 0;
+
+      // project: de mundo a coordenadas de pantalla (-1 a 1)
+      markerPosition.project(camera);
+      var onScreen = Math.abs(markerPosition.x) < 1 && Math.abs(markerPosition.y) < 1;
+      if (onScreen && !behind) return;
+
+      var dx = markerPosition.x * halfWidth;
+      var dy = -markerPosition.y * halfHeight;
+      // Si esta detras la proyeccion sale invertida
+      if (behind) {
+        dx = -dx;
+        dy = -dy;
+      }
+      if (dx === 0 && dy === 0) dy = 1;
+
+      // Se lleva el punto hasta el borde de la pantalla
+      var scale = Math.min(
+        (halfWidth - 40) / Math.abs(dx),
+        (halfHeight - 40) / Math.abs(dy)
+      );
+
+      var arrow = container.children[used];
+      if (!arrow) {
+        arrow = document.createElement('div');
+        arrow.className = 'edge-arrow';
+        container.appendChild(arrow);
+      }
+      arrow.style.left = (halfWidth + dx * scale) + 'px';
+      arrow.style.top = (halfHeight + dy * scale) + 'px';
+      arrow.style.transform = 'rotate(' + Math.atan2(dy, dx) + 'rad)';
+      arrow.style.borderLeftColor = marker.userData.state === 'seen' ?
+        '#' + marker.userData.material.color.getHexString() : '#ffd23f';
+      arrow.style.display = 'block';
+      used++;
+    });
+  }
+
+  for (var i = used; i < container.children.length; i++) {
+    container.children[i].style.display = 'none';
+  }
+}
+
+// El simbolo siempre mira a la camara (si no, de lado no se lee)
+function faceCamera(marker)
+{
+  marker.parent.getWorldQuaternion(markerQuaternion);
+  marker.quaternion.copy(markerQuaternion.invert()).multiply(camera.quaternion);
+}
+
+// El foco pasa de blanco a amarillo si estas cerca y a rojo si te ve
+function updateEnemyLight(light, state)
+{
+  var target = LIGHT_COLOR;
+  if (state === 'near') target = MARKER_COLOR;
+  if (state === 'seen') target = ALERT_COLOR;
+  light.color.lerp(target, 0.15);
+}
+
+function getAlertEnemies()
+{
+  var enemies = securityCameras.concat(guards);
+  policeCars.forEach(function(car) {
+    if (car.marker) enemies.push(car);
+  });
+  return enemies;
+}
+
+function getAllMarkers()
+{
+  return getAlertEnemies().map(function(enemy) { return enemy.marker; });
 }
 
 function getAllVisionFields()
@@ -2601,6 +2848,11 @@ function resetGame()
   document.getElementById('result').classList.remove('visible');
   alertLevel = 0;
   updateAlertHud();
+  getAlertEnemies().forEach(function(enemy) {
+    enemy.marker.userData.state = 'none';
+    enemy.marker.visible = false;
+    if (enemy.light) enemy.light.color.copy(LIGHT_COLOR);
+  });
 
   startIntro();
   updateCamera();
@@ -2647,6 +2899,7 @@ function render(time)
 
   // Minimapa abajo a la izquierda (viewport + scissor)
   playerMarker.visible = true;
+  showMapDots(true);
   cenital.position.set(player.position.x, 40, player.position.z);
   cenital.lookAt(player.position.x, 0, player.position.z);
   renderer.setViewport(0, 0, miniSize, miniSize);
@@ -2656,4 +2909,5 @@ function render(time)
   renderer.render(scene, cenital);
   renderer.setScissorTest(false);
   playerMarker.visible = false;
+  showMapDots(false);
 }

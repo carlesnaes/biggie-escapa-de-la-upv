@@ -90,6 +90,25 @@
         background: #ffcc33;
       }
 
+      /* Flechas en el borde hacia enemigos fuera de pantalla */
+      #edge-arrows {
+        position: fixed;
+        inset: 0;
+        z-index: 2;
+        pointer-events: none;
+      }
+
+      .edge-arrow {
+        position: absolute;
+        width: 0;
+        height: 0;
+        margin: -14px 0 0 -13px;
+        border-top: 14px solid transparent;
+        border-bottom: 14px solid transparent;
+        border-left: 26px solid #ff2738;
+        filter: drop-shadow(0 0 4px rgba(0, 0, 0, 0.8));
+      }
+
       #crosshair {
         position: fixed;
         top: 50%;
@@ -383,6 +402,8 @@
     </div>
 
     <div id="minimap-label">Minimapa</div>
+
+    <div id="edge-arrows"></div>
 
     <div id="alert">
       <span id="alert-text">¡TE ESTÁN VIENDO!</span>
